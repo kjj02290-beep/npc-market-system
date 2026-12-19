@@ -77,8 +77,6 @@ public final class MarketManager {
                             IntegerArgumentType.getInteger(context, "최소"),
                             IntegerArgumentType.getInteger(context, "최대"))))))
             .then(Commands.literal("변경").executes(context -> rerollAll(context.getSource().getServer(), context.getSource(), true)))
-            .then(Commands.literal("화폐설정").executes(context -> setCurrencyItem(context.getSource().getPlayerOrException())))
-            .then(Commands.literal("화폐초기화").executes(context -> resetCurrencyItem(context.getSource().getServer(), context.getSource())))
             .then(Commands.literal("목록").executes(context -> listEntries(context.getSource().getServer(), context.getSource())))
             .then(Commands.literal("해제").executes(context -> unregisterTarget(context.getSource().getPlayerOrException())))
         );
@@ -154,41 +152,11 @@ public final class MarketManager {
         entry.minPercent = data.minPercent;
         entry.maxPercent = data.maxPercent;
         data.entries.add(entry);
-        int initialPriceSlots = randomizePrices(npc, copyNpc, entry.minPercent, entry.maxPercent, data.currencyItem);
+        int initialPriceSlots = randomizePrices(npc, copyNpc, entry.minPercent, entry.maxPercent);
         data.setDirty();
         player.sendSystemMessage(Component.literal(
             "시세 NPC 등록 완료: 판매용 복제 NPC 생성 / 최초 가격 적용 확인 " + initialPriceSlots + "개 거래 슬롯"
         ));
-        return Command.SINGLE_SUCCESS;
-    }
-
-    private static int setCurrencyItem(ServerPlayer player) {
-        ItemStack held = player.getMainHandItem();
-        if (held.isEmpty()) {
-            return fail(player, "화폐로 사용할 아이템을 주손에 들어주세요.");
-        }
-
-        MarketData data = MarketData.get(player.getServer());
-        data.currencyItem = held.copy();
-        data.currencyItem.setCount(1);
-
-        int changedSlots = rerollAllInternal(player.getServer(), data);
-        data.setDirty();
-        player.sendSystemMessage(Component.literal(
-            "시세 화폐를 " + data.currencyItem.getHoverName().getString()
-                + "로 설정했습니다. 복제 NPC에 적용 확인된 거래 슬롯: " + changedSlots
-        ));
-        return Command.SINGLE_SUCCESS;
-    }
-
-    private static int resetCurrencyItem(MinecraftServer server, net.minecraft.commands.CommandSourceStack source) {
-        MarketData data = MarketData.get(server);
-        data.currencyItem = ItemStack.EMPTY;
-        int changedSlots = rerollAllInternal(server, data);
-        data.setDirty();
-        source.sendSuccess(() -> Component.literal(
-            "시세 화폐를 기본 에메랄드로 초기화했습니다. 적용 확인된 거래 슬롯: " + changedSlots
-        ), true);
         return Command.SINGLE_SUCCESS;
     }
 
@@ -235,7 +203,7 @@ public final class MarketManager {
         source.sendSuccess(() -> Component.literal(
             updated > 0
                 ? "시세 변동 범위 설정 및 복제 NPC 가격 적용 완료: " + min + "% ~ " + max + "% / 변경 확인된 거래 슬롯 " + updated + "개"
-                : "시세 변동 범위는 저장했지만 가격 변경을 확인한 거래 슬롯이 없습니다. 원본 NPC의 기준 화폐가 에메랄드인지 확인해주세요."
+                : "시세 변동 범위는 저장했지만 방향 전환을 적용할 거래 슬롯이 없습니다. 원본 NPC의 에메랄드 지불 거래를 확인해주세요."
         ), true);
         return Command.SINGLE_SUCCESS;
     }
@@ -247,7 +215,7 @@ public final class MarketManager {
         source.sendSuccess(() -> Component.literal(
             updated > 0
                 ? "시세 변경 완료: 복제 NPC의 가격 변경을 " + updated + "개 거래 슬롯에서 확인했습니다. 다음 정기 갱신 시간은 유지됩니다."
-                : "시세 변경 실패: 변경된 에메랄드 거래 슬롯이 없습니다. 원본 NPC의 거래 통화와 복제 NPC 등록 상태를 확인해주세요."
+                : "시세 변경 실패: 방향 전환을 확인한 거래 슬롯이 없습니다. 원본 NPC의 에메랄드 지불 거래와 복제 NPC 등록 상태를 확인해주세요."
         ), true);
         return Command.SINGLE_SUCCESS;
     }
@@ -291,7 +259,7 @@ public final class MarketManager {
 
             IEntity<?> activeWrapped = api.getIEntity(activeCopy);
             if (!(activeWrapped instanceof ICustomNpc<?> activeNpc) || !(activeNpc.getRole() instanceof IRoleTrader)) continue;
-            int verifiedSlots = randomizePrices(originalNpc, activeNpc, entry.minPercent, entry.maxPercent, data.currencyItem);
+            int verifiedSlots = randomizePrices(originalNpc, activeNpc, entry.minPercent, entry.maxPercent);
             updated += verifiedSlots;
             entry.x = x;
             entry.y = y;
@@ -304,106 +272,96 @@ public final class MarketManager {
     }
 
     /**
-     * The original emerald count is used as the base price. The configured currency item
-     * replaces emerald only in the cloned NPC's trader inventory.
+     * Reverses emerald-based trades on the cloned NPC only:
+     * the former result becomes the required input, and the former emerald payment
+     * becomes the result. The randomized market price is applied to the result count.
      */
     private static int randomizePrices(
             ICustomNpc<?> sourceNpc,
             ICustomNpc<?> copyNpc,
             int min,
-            int max,
-            ItemStack configuredCurrency) {
+            int max) {
         if (!(sourceNpc.getRole() instanceof IRoleTrader sourceRole)
                 || !(copyNpc.getRole() instanceof noppes.npcs.roles.RoleTrader copyRole)) {
             return 0;
         }
 
         int changedSlots = 0;
-        boolean useConfiguredCurrency = configuredCurrency != null && !configuredCurrency.isEmpty();
-
         for (int slot = 0; slot < 18; slot++) {
             IItemStack sold = sourceRole.getSold(slot);
-            if (sold == null || sold.isEmpty()) continue;
+            if (sold == null || sold.isEmpty() || sold.getMCItemStack() == null) continue;
 
             IItemStack baseCurrency1 = sourceRole.getCurrency1(slot);
             IItemStack baseCurrency2 = sourceRole.getCurrency2(slot);
+            boolean emeraldInFirst = isEmerald(baseCurrency1);
+            boolean emeraldInSecond = isEmerald(baseCurrency2);
+            if (!emeraldInFirst && !emeraldInSecond) continue;
 
-            if (isEmerald(baseCurrency1)) {
-                IItemStack previousCurrency = copyRole.getCurrency1(slot);
-                ItemStack targetTemplate = useConfiguredCurrency
-                    ? configuredCurrency.copy()
-                    : baseCurrency1.getMCItemStack().copy();
-                int previousAmount = isSameCurrency(previousCurrency, targetTemplate)
-                    ? previousCurrency.getStackSize() : -1;
+            IItemStack emeraldBase = emeraldInFirst ? baseCurrency1 : baseCurrency2;
+            ItemStack newPayment = sold.getMCItemStack().copy();
+            ItemStack payout = emeraldBase.getMCItemStack().copy();
+            int basePrice = (emeraldInFirst ? baseCurrency1.getStackSize() : 0)
+                + (emeraldInSecond ? baseCurrency2.getStackSize() : 0);
 
-                ItemStack priceStack = createPriceStack(baseCurrency1, targetTemplate, min, max, previousAmount);
-                copyRole.inventoryCurrency.setItem(slot, priceStack.copy());
+            ItemStack previousPayout = copyRole.inventorySold.getItem(slot);
+            int previousAmount = ItemStack.isSameItemSameTags(previousPayout, payout)
+                ? previousPayout.getCount() : -1;
+            payout.setCount(randomizedPriceQuantity(
+                basePrice, payout.getMaxStackSize(), min, max, previousAmount));
 
-                ItemStack written = copyRole.inventoryCurrency.getItem(slot);
-                if (ItemStack.isSameItemSameTags(written, priceStack)
-                        && written.getCount() == priceStack.getCount()) {
-                    changedSlots++;
-                } else {
-                    System.err.println("[NPC Market System] Failed to verify clone currency slot " + slot);
-                }
+            // Replace the emerald input slot with the old result item.
+            int paymentIndex = emeraldInFirst ? slot : slot + 18;
+            copyRole.inventoryCurrency.setItem(paymentIndex, newPayment.copy());
+
+            // If both payment slots were emeralds, one crop input is sufficient.
+            if (emeraldInFirst && emeraldInSecond) {
+                copyRole.inventoryCurrency.setItem(slot + 18, ItemStack.EMPTY);
             }
 
-            if (isEmerald(baseCurrency2)) {
-                IItemStack previousCurrency = copyRole.getCurrency2(slot);
-                ItemStack targetTemplate = useConfiguredCurrency
-                    ? configuredCurrency.copy()
-                    : baseCurrency2.getMCItemStack().copy();
-                int previousAmount = isSameCurrency(previousCurrency, targetTemplate)
-                    ? previousCurrency.getStackSize() : -1;
+            // The old emerald payment is now the trade result.
+            copyRole.inventorySold.setItem(slot, payout.copy());
 
-                ItemStack priceStack = createPriceStack(baseCurrency2, targetTemplate, min, max, previousAmount);
-                copyRole.inventoryCurrency.setItem(slot + 18, priceStack.copy());
+            ItemStack writtenPayment = copyRole.inventoryCurrency.getItem(paymentIndex);
+            ItemStack writtenPayout = copyRole.inventorySold.getItem(slot);
+            boolean paymentVerified = ItemStack.isSameItemSameTags(writtenPayment, newPayment)
+                && writtenPayment.getCount() == newPayment.getCount();
+            boolean payoutVerified = ItemStack.isSameItemSameTags(writtenPayout, payout)
+                && writtenPayout.getCount() == payout.getCount();
 
-                ItemStack written = copyRole.inventoryCurrency.getItem(slot + 18);
-                if (ItemStack.isSameItemSameTags(written, priceStack)
-                        && written.getCount() == priceStack.getCount()) {
-                    changedSlots++;
-                } else {
-                    System.err.println("[NPC Market System] Failed to verify second clone currency slot " + slot);
-                }
+            if (paymentVerified && payoutVerified) {
+                changedSlots++;
+            } else {
+                System.err.println("[NPC Market System] Failed to verify reversed trade in clone slot " + slot);
             }
         }
 
         copyRole.inventoryCurrency.setChanged();
+        copyRole.inventorySold.setChanged();
         copyRole.toSave = true;
         copyNpc.updateClient();
         return changedSlots;
     }
 
-    private static boolean isSameCurrency(IItemStack current, ItemStack expected) {
-        return current != null && !current.isEmpty()
-            && current.getMCItemStack() != null
-            && ItemStack.isSameItemSameTags(current.getMCItemStack(), expected);
-    }
-
-    private static ItemStack createPriceStack(
-            IItemStack baseCurrency,
-            ItemStack targetTemplate,
+    private static int randomizedPriceQuantity(
+            int baseAmount,
+            int maxStackSize,
             int min,
             int max,
             int previousAmount) {
-        ItemStack result = targetTemplate.copy();
-        int percent = ThreadLocalRandom.current().nextInt(min, max + 1);
-        int quantity = scaledQuantity(baseCurrency.getStackSize(), result.getMaxStackSize(), percent);
+        int selectedPercent = ThreadLocalRandom.current().nextInt(min, max + 1);
+        int quantity = scaledQuantity(baseAmount, maxStackSize, selectedPercent);
 
         List<Integer> alternatives = new ArrayList<>();
-        for (int candidatePercent = min; candidatePercent <= max; candidatePercent++) {
-            int candidateQuantity = scaledQuantity(baseCurrency.getStackSize(), result.getMaxStackSize(), candidatePercent);
-            if (candidateQuantity != previousAmount && !alternatives.contains(candidateQuantity)) {
-                alternatives.add(candidateQuantity);
+        for (int percent = min; percent <= max; percent++) {
+            int candidate = scaledQuantity(baseAmount, maxStackSize, percent);
+            if (candidate != previousAmount && !alternatives.contains(candidate)) {
+                alternatives.add(candidate);
             }
         }
         if (quantity == previousAmount && !alternatives.isEmpty()) {
             quantity = alternatives.get(ThreadLocalRandom.current().nextInt(alternatives.size()));
         }
-
-        result.setCount(quantity);
-        return result;
+        return quantity;
     }
 
     private static int scaledQuantity(int baseAmount, int maxStackSize, int percent) {
@@ -419,10 +377,9 @@ public final class MarketManager {
 
     private static int listEntries(MinecraftServer server, net.minecraft.commands.CommandSourceStack source) {
         MarketData data = MarketData.get(server);
-        String currencyName = data.currencyItem.isEmpty() ? "에메랄드(기본)" : data.currencyItem.getHoverName().getString();
         source.sendSuccess(() -> Component.literal(
             "등록된 시세 NPC: " + data.entries.size() + "개 / 변동 범위: "
-                + data.minPercent + "% ~ " + data.maxPercent + "% / 가격 화폐: " + currencyName
+                + data.minPercent + "% ~ " + data.maxPercent + "% / 거래 방향: 상품 지불 → 가격 아이템 수령"
         ), false);
         for (int i = 0; i < data.entries.size(); i++) {
             MarketEntry entry = data.entries.get(i);
@@ -580,7 +537,6 @@ public final class MarketManager {
         int minPercent = 80;
         int maxPercent = 120;
         long nextUpdateMillis;
-        ItemStack currencyItem = ItemStack.EMPTY;
 
         static MarketData get(MinecraftServer server) {
             return server.overworld().getDataStorage().computeIfAbsent(MarketData::load, MarketData::new, "npc_market_system");
@@ -591,8 +547,6 @@ public final class MarketManager {
             data.minPercent = tag.contains("Min") ? tag.getInt("Min") : 80;
             data.maxPercent = tag.contains("Max") ? tag.getInt("Max") : 120;
             data.nextUpdateMillis = tag.getLong("NextUpdate");
-            data.currencyItem = tag.contains("CurrencyItem", Tag.TAG_COMPOUND)
-                ? ItemStack.of(tag.getCompound("CurrencyItem")) : ItemStack.EMPTY;
             ListTag list = tag.getList("Entries", Tag.TAG_COMPOUND);
             for (int i = 0; i < list.size(); i++) data.entries.add(MarketEntry.load(list.getCompound(i)));
             return data;
@@ -603,13 +557,6 @@ public final class MarketManager {
             tag.putInt("Min", minPercent);
             tag.putInt("Max", maxPercent);
             tag.putLong("NextUpdate", nextUpdateMillis);
-            if (!currencyItem.isEmpty()) {
-                ItemStack savedCurrency = currencyItem.copy();
-                savedCurrency.setCount(1);
-                tag.put("CurrencyItem", savedCurrency.save(new CompoundTag()));
-            } else {
-                tag.remove("CurrencyItem");
-            }
             ListTag list = new ListTag();
             for (MarketEntry entry : entries) list.add(entry.save());
             tag.put("Entries", list);
