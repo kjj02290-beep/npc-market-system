@@ -198,8 +198,9 @@ public final class MarketManager {
         int updated = rerollAllInternal(server, data);
         data.setDirty();
         source.sendSuccess(() -> Component.literal(
-            "시세 변동 범위 설정 및 즉시 적용 완료: " + min + "% ~ " + max +
-            "% / 가격 갱신 " + updated + "개 NPC"
+            updated > 0
+                ? "시세 변동 범위 설정 및 복제 NPC 가격 적용 완료: " + min + "% ~ " + max + "% / 변경 확인된 거래 슬롯 " + updated + "개"
+                : "시세 변동 범위는 저장했지만 변경된 에메랄드 거래 슬롯을 찾지 못했습니다. 판매 NPC의 가격 재료가 에메랄드인지 확인해주세요."
         ), true);
         return Command.SINGLE_SUCCESS;
     }
@@ -208,7 +209,11 @@ public final class MarketManager {
         MarketData data = MarketData.get(server);
         int updated = rerollAllInternal(server, data);
         data.setDirty();
-        source.sendSuccess(() -> Component.literal("시세 변경 완료: " + updated + "개 NPC의 가격을 다시 정했습니다. 다음 정기 갱신 시간은 유지됩니다."), true);
+        source.sendSuccess(() -> Component.literal(
+            updated > 0
+                ? "시세 변경 완료: 복제 NPC의 가격 변경을 " + updated + "개 거래 슬롯에서 확인했습니다. 다음 정기 갱신 시간은 유지됩니다."
+                : "시세 변경 실패: 변경된 에메랄드 거래 슬롯이 없습니다. 원본 NPC의 거래 통화와 복제 NPC 등록 상태를 확인해주세요."
+        ), true);
         return Command.SINGLE_SUCCESS;
     }
 
@@ -268,45 +273,67 @@ public final class MarketManager {
      * A reroll prefers a different integer price when the configured percentage range can produce one,
      * so low base prices (for example, one emerald) do not appear unchanged on every reroll.
      */
-    private static void randomizePrices(ICustomNpc<?> sourceNpc, ICustomNpc<?> copyNpc, int min, int max) {
-        if (!(sourceNpc.getRole() instanceof IRoleTrader sourceRole) || !(copyNpc.getRole() instanceof IRoleTrader copyRole)) return;
+    /**
+     * Calculates prices from the original NPC, but writes only to the cloned NPC's backing
+     * trader inventory. RoleTrader.set() in this CustomNPCs build edits its raw list directly
+     * and does not notify the backing container, so use NpcMiscInventory.setItem() instead.
+     *
+     * @return number of offer slots whose emerald amount was verified after writing
+     */
+    private static int randomizePrices(ICustomNpc<?> sourceNpc, ICustomNpc<?> copyNpc, int min, int max) {
+        if (!(sourceNpc.getRole() instanceof IRoleTrader sourceRole)
+                || !(copyNpc.getRole() instanceof noppes.npcs.roles.RoleTrader copyRole)) {
+            return 0;
+        }
 
+        int changedSlots = 0;
         for (int slot = 0; slot < 18; slot++) {
             IItemStack sold = sourceRole.getSold(slot);
             if (sold == null || sold.isEmpty()) continue;
 
-            IItemStack currency1 = sourceRole.getCurrency1(slot);
-            IItemStack currency2 = sourceRole.getCurrency2(slot);
-            IItemStack currentCurrency1 = copyRole.getCurrency1(slot);
-            IItemStack currentCurrency2 = copyRole.getCurrency2(slot);
-            boolean changed = false;
+            IItemStack baseCurrency1 = sourceRole.getCurrency1(slot);
+            IItemStack baseCurrency2 = sourceRole.getCurrency2(slot);
+            IItemStack oldCurrency1 = copyRole.getCurrency1(slot);
+            IItemStack oldCurrency2 = copyRole.getCurrency2(slot);
 
-            if (isEmerald(currency1)) {
-                int previousAmount = currentCurrency1 == null || currentCurrency1.isEmpty()
-                    ? currency1.getStackSize() : currentCurrency1.getStackSize();
-                currency1 = randomizedStack(currency1, min, max, previousAmount);
-                changed = true;
-            } else if (isEmerald(currency2)) {
-                int previousAmount = currentCurrency2 == null || currentCurrency2.isEmpty()
-                    ? currency2.getStackSize() : currentCurrency2.getStackSize();
-                currency2 = randomizedStack(currency2, min, max, previousAmount);
-                changed = true;
+            if (isEmerald(baseCurrency1)) {
+                int previous = isEmerald(oldCurrency1) ? oldCurrency1.getStackSize() : -1;
+                IItemStack price = randomizedStack(baseCurrency1, min, max, previous);
+                copyRole.inventoryCurrency.setItem(slot, price.getMCItemStack().copy());
+
+                IItemStack written = copyRole.getCurrency1(slot);
+                if (isEmerald(written) && written.getStackSize() == price.getStackSize()) {
+                    changedSlots++;
+                } else {
+                    System.err.println("[NPC Market System] Failed to verify emerald price in clone slot " + slot);
+                }
             }
 
-            if (!changed) continue;
+            if (isEmerald(baseCurrency2)) {
+                int previous = isEmerald(oldCurrency2) ? oldCurrency2.getStackSize() : -1;
+                IItemStack price = randomizedStack(baseCurrency2, min, max, previous);
+                copyRole.inventoryCurrency.setItem(slot + 18, price.getMCItemStack().copy());
 
-            // Never call set() on sourceRole. Only the sales clone receives the new offer.
-            IItemStack copyCurrency1 = currency1 == null || currency1.isEmpty() ? currency1 : currency1.copy();
-            IItemStack copyCurrency2 = currency2 == null || currency2.isEmpty() ? currency2 : currency2.copy();
-            copyRole.set(slot, copyCurrency1, copyCurrency2, sold.copy());
+                IItemStack written = copyRole.getCurrency2(slot);
+                if (isEmerald(written) && written.getStackSize() == price.getStackSize()) {
+                    changedSlots++;
+                } else {
+                    System.err.println("[NPC Market System] Failed to verify second emerald price in clone slot " + slot);
+                }
+            }
         }
 
-        // Force the cloned NPC's updated trader data to clients.
+        // Notify the backing inventory and mark trader data for saving before syncing clients.
+        copyRole.inventoryCurrency.setChanged();
+        copyRole.toSave = true;
         copyNpc.updateClient();
+        return changedSlots;
     }
 
     private static boolean isEmerald(IItemStack stack) {
-        return stack != null && !stack.isEmpty() && "minecraft:emerald".equals(stack.getName());
+        return stack != null && !stack.isEmpty()
+            && stack.getMCItemStack() != null
+            && stack.getMCItemStack().is(net.minecraft.world.item.Items.EMERALD);
     }
 
     private static IItemStack randomizedStack(IItemStack base, int min, int max, int previousAmount) {
@@ -314,7 +341,7 @@ public final class MarketManager {
         int percent = ThreadLocalRandom.current().nextInt(min, max + 1);
         int quantity = scaledQuantity(base, percent);
 
-        // Build the set of valid prices the percentage range can actually produce.
+        // Prefer a different reachable price when the range allows it.
         List<Integer> alternatives = new ArrayList<>();
         for (int candidatePercent = min; candidatePercent <= max; candidatePercent++) {
             int candidateQuantity = scaledQuantity(base, candidatePercent);
@@ -322,8 +349,6 @@ public final class MarketManager {
                 alternatives.add(candidateQuantity);
             }
         }
-
-        // If rounding would repeat the previous price, select another reachable price when possible.
         if (quantity == previousAmount && !alternatives.isEmpty()) {
             quantity = alternatives.get(ThreadLocalRandom.current().nextInt(alternatives.size()));
         }
