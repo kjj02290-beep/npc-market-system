@@ -49,7 +49,7 @@ public final class MarketManager {
     public static void onServerStarted(ServerStartedEvent event) {
         activeServer = event.getServer();
         if (NpcAPI.Instance() == null) {
-            activeServer.getLogger().error("[NPC Market System] CustomNPCs API is unavailable.");
+            System.err.println("[NPC Market System] CustomNPCs API is unavailable.");
         }
     }
 
@@ -92,7 +92,7 @@ public final class MarketManager {
             rerollAllInternal(server, data);
             data.nextUpdateMillis = nextHour(now);
             data.setDirty();
-            server.getLogger().info("[NPC Market System] Hourly market prices updated.");
+            System.out.println("[NPC Market System] Hourly market prices updated.");
         }
     }
 
