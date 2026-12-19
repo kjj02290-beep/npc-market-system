@@ -263,38 +263,78 @@ public final class MarketManager {
         return updated;
     }
 
+    /**
+     * Reads the original NPC's trade definitions but writes price changes only to the cloned NPC.
+     * A reroll prefers a different integer price when the configured percentage range can produce one,
+     * so low base prices (for example, one emerald) do not appear unchanged on every reroll.
+     */
     private static void randomizePrices(ICustomNpc<?> sourceNpc, ICustomNpc<?> copyNpc, int min, int max) {
         if (!(sourceNpc.getRole() instanceof IRoleTrader sourceRole) || !(copyNpc.getRole() instanceof IRoleTrader copyRole)) return;
-        NpcAPI api = NpcAPI.Instance();
+
         for (int slot = 0; slot < 18; slot++) {
             IItemStack sold = sourceRole.getSold(slot);
+            if (sold == null || sold.isEmpty()) continue;
+
             IItemStack currency1 = sourceRole.getCurrency1(slot);
             IItemStack currency2 = sourceRole.getCurrency2(slot);
-            if (sold == null || sold.isEmpty()) continue;
+            IItemStack currentCurrency1 = copyRole.getCurrency1(slot);
+            IItemStack currentCurrency2 = copyRole.getCurrency2(slot);
             boolean changed = false;
-            if (currency1 != null && !currency1.isEmpty() && "minecraft:emerald".equals(currency1.getName())) {
-                currency1 = randomizedStack(currency1, min, max);
+
+            if (isEmerald(currency1)) {
+                int previousAmount = currentCurrency1 == null || currentCurrency1.isEmpty()
+                    ? currency1.getStackSize() : currentCurrency1.getStackSize();
+                currency1 = randomizedStack(currency1, min, max, previousAmount);
                 changed = true;
-            } else if (currency2 != null && !currency2.isEmpty() && "minecraft:emerald".equals(currency2.getName())) {
-                currency2 = randomizedStack(currency2, min, max);
+            } else if (isEmerald(currency2)) {
+                int previousAmount = currentCurrency2 == null || currentCurrency2.isEmpty()
+                    ? currency2.getStackSize() : currentCurrency2.getStackSize();
+                currency2 = randomizedStack(currency2, min, max, previousAmount);
                 changed = true;
             }
+
             if (!changed) continue;
+
+            // Never call set() on sourceRole. Only the sales clone receives the new offer.
             IItemStack copyCurrency1 = currency1 == null || currency1.isEmpty() ? currency1 : currency1.copy();
             IItemStack copyCurrency2 = currency2 == null || currency2.isEmpty() ? currency2 : currency2.copy();
-            IItemStack copySold = sold.copy();
-            copyRole.set(slot, copyCurrency1, copyCurrency2, copySold);
+            copyRole.set(slot, copyCurrency1, copyCurrency2, sold.copy());
         }
+
+        // Force the cloned NPC's updated trader data to clients.
         copyNpc.updateClient();
     }
 
-    private static IItemStack randomizedStack(IItemStack base, int min, int max) {
+    private static boolean isEmerald(IItemStack stack) {
+        return stack != null && !stack.isEmpty() && "minecraft:emerald".equals(stack.getName());
+    }
+
+    private static IItemStack randomizedStack(IItemStack base, int min, int max, int previousAmount) {
         IItemStack result = base.copy();
         int percent = ThreadLocalRandom.current().nextInt(min, max + 1);
-        long quantity = Math.round(base.getStackSize() * (percent / 100.0D));
-        int safeQuantity = (int) Math.max(1L, Math.min((long) base.getMaxStackSize(), quantity));
-        result.setStackSize(safeQuantity);
+        int quantity = scaledQuantity(base, percent);
+
+        // Build the set of valid prices the percentage range can actually produce.
+        List<Integer> alternatives = new ArrayList<>();
+        for (int candidatePercent = min; candidatePercent <= max; candidatePercent++) {
+            int candidateQuantity = scaledQuantity(base, candidatePercent);
+            if (candidateQuantity != previousAmount && !alternatives.contains(candidateQuantity)) {
+                alternatives.add(candidateQuantity);
+            }
+        }
+
+        // If rounding would repeat the previous price, select another reachable price when possible.
+        if (quantity == previousAmount && !alternatives.isEmpty()) {
+            quantity = alternatives.get(ThreadLocalRandom.current().nextInt(alternatives.size()));
+        }
+
+        result.setStackSize(quantity);
         return result;
+    }
+
+    private static int scaledQuantity(IItemStack base, int percent) {
+        long quantity = Math.round(base.getStackSize() * (percent / 100.0D));
+        return (int) Math.max(1L, Math.min((long) base.getMaxStackSize(), quantity));
     }
 
     private static int listEntries(MinecraftServer server, net.minecraft.commands.CommandSourceStack source) {
