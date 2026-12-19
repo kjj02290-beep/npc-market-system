@@ -1,0 +1,389 @@
+package kr.kaiannpc.market;
+
+import com.mojang.brigadier.arguments.IntegerArgumentType;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.Tag;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.phys.EntityHitResult;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.level.saveddata.SavedData;
+import net.minecraftforge.event.RegisterCommandsEvent;
+import net.minecraftforge.event.TickEvent;
+import net.minecraftforge.event.server.ServerStartedEvent;
+import net.minecraftforge.event.server.ServerStoppingEvent;
+import net.minecraftforge.eventbus.api.SubscribeEvent;
+import net.minecraftforge.fml.ModList;
+import net.minecraftforge.fml.common.Mod;
+import noppes.npcs.api.NpcAPI;
+import noppes.npcs.api.entity.ICustomNpc;
+import noppes.npcs.api.entity.IEntity;
+import noppes.npcs.api.entity.data.role.IRoleTrader;
+import noppes.npcs.api.handler.ICloneHandler;
+import noppes.npcs.api.item.IItemStack;
+
+import com.mojang.brigadier.Command;
+import net.minecraft.commands.Commands;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
+
+@Mod.EventBusSubscriber(modid = NPCMarketSystem.MOD_ID)
+public final class MarketManager {
+    private static final int CLONE_TAB = 8;
+    private static final double TARGET_RANGE = 8.0D;
+    private static MinecraftServer activeServer;
+
+    private MarketManager() {}
+
+    @SubscribeEvent
+    public static void onServerStarted(ServerStartedEvent event) {
+        activeServer = event.getServer();
+        if (NpcAPI.Instance() == null) {
+            activeServer.getLogger().error("[NPC Market System] CustomNPCs API is unavailable.");
+        }
+    }
+
+    @SubscribeEvent
+    public static void onServerStopping(ServerStoppingEvent event) {
+        activeServer = null;
+    }
+
+    @SubscribeEvent
+    public static void onRegisterCommands(RegisterCommandsEvent event) {
+        event.getDispatcher().register(Commands.literal("시세")
+            .requires(source -> source.hasPermission(2))
+            .then(Commands.literal("등록").executes(context -> registerTarget(context.getSource().getPlayerOrException())))
+            .then(Commands.literal("변동")
+                .then(Commands.argument("최소", IntegerArgumentType.integer(1, 10000))
+                    .then(Commands.argument("최대", IntegerArgumentType.integer(1, 10000))
+                        .executes(context -> setRange(
+                            context.getSource().getServer(),
+                            context.getSource(),
+                            IntegerArgumentType.getInteger(context, "최소"),
+                            IntegerArgumentType.getInteger(context, "최대"))))))
+            .then(Commands.literal("변경").executes(context -> rerollAll(context.getSource().getServer(), context.getSource(), true)))
+            .then(Commands.literal("목록").executes(context -> listEntries(context.getSource().getServer(), context.getSource())))
+            .then(Commands.literal("해제").executes(context -> unregisterTarget(context.getSource().getPlayerOrException())))
+        );
+    }
+
+    @SubscribeEvent
+    public static void onServerTick(TickEvent.ServerTickEvent event) {
+        if (event.phase != TickEvent.Phase.END) return;
+        MinecraftServer server = event.getServer();
+        MarketData data = MarketData.get(server);
+        long now = System.currentTimeMillis();
+        if (data.nextUpdateMillis == 0L) {
+            data.nextUpdateMillis = nextHour(now);
+            data.setDirty();
+            return;
+        }
+        if (now >= data.nextUpdateMillis) {
+            rerollAllInternal(server, data);
+            data.nextUpdateMillis = nextHour(now);
+            data.setDirty();
+            server.getLogger().info("[NPC Market System] Hourly market prices updated.");
+        }
+    }
+
+    private static int registerTarget(ServerPlayer player) {
+        NpcAPI api = NpcAPI.Instance();
+        if (api == null) return fail(player, "CustomNPCs API를 찾을 수 없습니다.");
+        Entity target = getLookedAtEntity(player);
+        if (target == null) return fail(player, "바라보고 있는 NPC를 찾을 수 없습니다.");
+        IEntity<?> wrapped = api.getIEntity(target);
+        if (!(wrapped instanceof ICustomNpc<?> npc)) return fail(player, "CustomNPCs NPC가 아닙니다.");
+        if (!(npc.getRole() instanceof IRoleTrader)) return fail(player, "해당 NPC의 역할이 상인이 아닙니다.");
+
+        MarketData data = MarketData.get(player.server);
+        for (MarketEntry existing : data.entries) {
+            if (existing.templateUuid.equals(target.getUUID().toString())) {
+                return fail(player, "이미 시세 관리에 등록된 NPC입니다.");
+            }
+        }
+
+        String cloneName = "npc_market_" + UUID.randomUUID().toString().replace("-", "");
+        ICloneHandler clones = api.getClones();
+        clones.set(CLONE_TAB, cloneName, wrapped);
+        double copyX = target.getX() + 2.0D;
+        double copyY = target.getY();
+        double copyZ = target.getZ();
+        IEntity<?> spawned = clones.spawn(copyX, copyY, copyZ, CLONE_TAB, cloneName, api.getIWorld((ServerLevel) player.serverLevel()));
+        if (spawned == null || spawned.getMCEntity() == null) {
+            clones.remove(CLONE_TAB, cloneName);
+            return fail(player, "판매용 NPC 복제에 실패했습니다. 서버 로그를 확인해주세요.");
+        }
+        Entity copyEntity = spawned.getMCEntity();
+        copyEntity.setYRot(target.getYRot());
+        copyEntity.setXRot(target.getXRot());
+        IEntity<?> copyWrapped = api.getIEntity(copyEntity);
+        if (!(copyWrapped instanceof ICustomNpc<?> copyNpc) || !(copyNpc.getRole() instanceof IRoleTrader)) {
+            copyEntity.discard();
+            clones.remove(CLONE_TAB, cloneName);
+            return fail(player, "복제된 NPC의 상인 역할을 확인할 수 없습니다.");
+        }
+
+        MarketEntry entry = new MarketEntry();
+        entry.templateUuid = target.getUUID().toString();
+        entry.copyUuid = copyEntity.getUUID().toString();
+        entry.dimension = player.serverLevel().dimension().location().toString();
+        entry.cloneName = cloneName;
+        entry.x = copyX;
+        entry.y = copyY;
+        entry.z = copyZ;
+        entry.yRot = target.getYRot();
+        entry.xRot = target.getXRot();
+        entry.minPercent = data.minPercent;
+        entry.maxPercent = data.maxPercent;
+        data.entries.add(entry);
+        randomizePrices(npc, copyNpc, entry.minPercent, entry.maxPercent);
+        data.setDirty();
+        player.sendSystemMessage(Component.literal("시세 NPC 등록 완료: 원본 NPC를 복제해 2블록 옆에 판매용 NPC를 만들었습니다."));
+        return Command.SINGLE_SUCCESS;
+    }
+
+    private static int unregisterTarget(ServerPlayer player) {
+        NpcAPI api = NpcAPI.Instance();
+        Entity target = getLookedAtEntity(player);
+        if (target == null) return fail(player, "해제할 원본 NPC를 바라봐주세요.");
+        MarketData data = MarketData.get(player.server);
+        MarketEntry found = null;
+        for (MarketEntry entry : data.entries) {
+            if (entry.templateUuid.equals(target.getUUID().toString())) {
+                found = entry;
+                break;
+            }
+        }
+        if (found == null) return fail(player, "바라보는 NPC는 시세 관리에 등록되어 있지 않습니다.");
+        ServerLevel level = getLevel(player.server, found.dimension);
+        if (level != null) {
+            Entity copy = level.getEntity(UUID.fromString(found.copyUuid));
+            if (copy != null) copy.discard();
+        }
+        if (api != null) api.getClones().remove(CLONE_TAB, found.cloneName);
+        data.entries.remove(found);
+        data.setDirty();
+        player.sendSystemMessage(Component.literal("시세 등록을 해제하고 판매용 NPC를 제거했습니다."));
+        return Command.SINGLE_SUCCESS;
+    }
+
+    private static int setRange(MinecraftServer server, net.minecraft.commands.CommandSourceStack source, int min, int max) {
+        if (min > max) {
+            source.sendFailure(Component.literal("최소값은 최대값보다 클 수 없습니다."));
+            return 0;
+        }
+        MarketData data = MarketData.get(server);
+        data.minPercent = min;
+        data.maxPercent = max;
+        for (MarketEntry entry : data.entries) {
+            entry.minPercent = min;
+            entry.maxPercent = max;
+        }
+        data.setDirty();
+        source.sendSuccess(() -> Component.literal("시세 변동 범위를 " + min + "% ~ " + max + "%로 설정했습니다."), true);
+        return Command.SINGLE_SUCCESS;
+    }
+
+    private static int rerollAll(MinecraftServer server, net.minecraft.commands.CommandSourceStack source, boolean announce) {
+        MarketData data = MarketData.get(server);
+        int updated = rerollAllInternal(server, data);
+        data.setDirty();
+        source.sendSuccess(() -> Component.literal("시세 변경 완료: " + updated + "개 NPC의 가격을 다시 정했습니다. 다음 정기 갱신 시간은 유지됩니다."), true);
+        return Command.SINGLE_SUCCESS;
+    }
+
+    private static int rerollAllInternal(MinecraftServer server, MarketData data) {
+        NpcAPI api = NpcAPI.Instance();
+        if (api == null) return 0;
+        int updated = 0;
+        for (MarketEntry entry : data.entries) {
+            ServerLevel level = getLevel(server, entry.dimension);
+            if (level == null) continue;
+            Entity originalEntity = level.getEntity(UUID.fromString(entry.templateUuid));
+            if (originalEntity == null) continue;
+            IEntity<?> originalWrapped = api.getIEntity(originalEntity);
+            if (!(originalWrapped instanceof ICustomNpc<?> originalNpc) || !(originalNpc.getRole() instanceof IRoleTrader)) continue;
+
+            Entity oldCopy = level.getEntity(UUID.fromString(entry.copyUuid));
+            double x = oldCopy != null ? oldCopy.getX() : entry.x;
+            double y = oldCopy != null ? oldCopy.getY() : entry.y;
+            double z = oldCopy != null ? oldCopy.getZ() : entry.z;
+            float yaw = oldCopy != null ? oldCopy.getYRot() : entry.yRot;
+            float pitch = oldCopy != null ? oldCopy.getXRot() : entry.xRot;
+
+            ICloneHandler clones = api.getClones();
+            clones.set(CLONE_TAB, entry.cloneName, originalWrapped);
+            IEntity<?> spawned = clones.spawn(x, y, z, CLONE_TAB, entry.cloneName, api.getIWorld(level));
+            if (spawned == null || spawned.getMCEntity() == null) continue;
+            Entity newCopyEntity = spawned.getMCEntity();
+            newCopyEntity.setYRot(yaw);
+            newCopyEntity.setXRot(pitch);
+            IEntity<?> newCopyWrapped = api.getIEntity(newCopyEntity);
+            if (!(newCopyWrapped instanceof ICustomNpc<?> newCopyNpc) || !(newCopyNpc.getRole() instanceof IRoleTrader)) {
+                newCopyEntity.discard();
+                continue;
+            }
+            randomizePrices(originalNpc, newCopyNpc, entry.minPercent, entry.maxPercent);
+            if (oldCopy != null && oldCopy != newCopyEntity) oldCopy.discard();
+            entry.copyUuid = newCopyEntity.getUUID().toString();
+            entry.x = x;
+            entry.y = y;
+            entry.z = z;
+            entry.yRot = yaw;
+            entry.xRot = pitch;
+            updated++;
+        }
+        data.setDirty();
+        return updated;
+    }
+
+    private static void randomizePrices(ICustomNpc<?> sourceNpc, ICustomNpc<?> copyNpc, int min, int max) {
+        if (!(sourceNpc.getRole() instanceof IRoleTrader sourceRole) || !(copyNpc.getRole() instanceof IRoleTrader copyRole)) return;
+        NpcAPI api = NpcAPI.Instance();
+        for (int slot = 0; slot < 18; slot++) {
+            IItemStack sold = sourceRole.getSold(slot);
+            IItemStack currency1 = sourceRole.getCurrency1(slot);
+            IItemStack currency2 = sourceRole.getCurrency2(slot);
+            if (sold == null || sold.isEmpty()) continue;
+            boolean changed = false;
+            if (currency1 != null && !currency1.isEmpty() && "minecraft:emerald".equals(currency1.getName())) {
+                currency1 = randomizedStack(currency1, min, max);
+                changed = true;
+            } else if (currency2 != null && !currency2.isEmpty() && "minecraft:emerald".equals(currency2.getName())) {
+                currency2 = randomizedStack(currency2, min, max);
+                changed = true;
+            }
+            if (!changed) continue;
+            IItemStack copyCurrency1 = currency1 == null || currency1.isEmpty() ? currency1 : currency1.copy();
+            IItemStack copyCurrency2 = currency2 == null || currency2.isEmpty() ? currency2 : currency2.copy();
+            IItemStack copySold = sold.copy();
+            copyRole.set(slot, copyCurrency1, copyCurrency2, copySold);
+        }
+        copyNpc.updateClient();
+    }
+
+    private static IItemStack randomizedStack(IItemStack base, int min, int max) {
+        IItemStack result = base.copy();
+        int percent = ThreadLocalRandom.current().nextInt(min, max + 1);
+        long quantity = Math.round(base.getStackSize() * (percent / 100.0D));
+        int safeQuantity = (int) Math.max(1L, Math.min((long) base.getMaxStackSize(), quantity));
+        result.setStackSize(safeQuantity);
+        return result;
+    }
+
+    private static int listEntries(MinecraftServer server, net.minecraft.commands.CommandSourceStack source) {
+        MarketData data = MarketData.get(server);
+        source.sendSuccess(() -> Component.literal("등록된 시세 NPC: " + data.entries.size() + "개 / 변동 범위: " + data.minPercent + "% ~ " + data.maxPercent + "%"), false);
+        for (int i = 0; i < data.entries.size(); i++) {
+            MarketEntry entry = data.entries.get(i);
+            String message = (i + 1) + ". 원본 UUID " + entry.templateUuid + " | 판매 NPC 위치 " +
+                entry.dimension + " " + String.format("%.1f, %.1f, %.1f", entry.x, entry.y, entry.z) +
+                " | " + entry.minPercent + "%~" + entry.maxPercent + "%";
+            source.sendSuccess(() -> Component.literal(message), false);
+        }
+        long next = data.nextUpdateMillis;
+        String time = next == 0 ? "서버 시작 후 설정" : new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new java.util.Date(next));
+        source.sendSuccess(() -> Component.literal("다음 자동 시세 갱신: " + time), false);
+        return Command.SINGLE_SUCCESS;
+    }
+
+    private static Entity getLookedAtEntity(ServerPlayer player) {
+        HitResult hit = player.pick(TARGET_RANGE, 0.0F, false);
+        if (hit instanceof EntityHitResult entityHit) return entityHit.getEntity();
+        return null;
+    }
+
+    private static ServerLevel getLevel(MinecraftServer server, String dimension) {
+        try {
+            return server.getLevel(ResourceKey.create(Registries.DIMENSION, new ResourceLocation(dimension)));
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static long nextHour(long now) {
+        long hour = 60L * 60L * 1000L;
+        return (Math.floorDiv(now, hour) + 1L) * hour;
+    }
+
+    private static int fail(ServerPlayer player, String message) {
+        player.sendSystemMessage(Component.literal(message));
+        return 0;
+    }
+
+    private static final class MarketEntry {
+        String templateUuid;
+        String copyUuid;
+        String dimension;
+        String cloneName;
+        double x, y, z;
+        float yRot, xRot;
+        int minPercent, maxPercent;
+
+        CompoundTag save() {
+            CompoundTag tag = new CompoundTag();
+            tag.putString("Template", templateUuid);
+            tag.putString("Copy", copyUuid);
+            tag.putString("Dimension", dimension);
+            tag.putString("CloneName", cloneName);
+            tag.putDouble("X", x); tag.putDouble("Y", y); tag.putDouble("Z", z);
+            tag.putFloat("Yaw", yRot); tag.putFloat("Pitch", xRot);
+            tag.putInt("Min", minPercent); tag.putInt("Max", maxPercent);
+            return tag;
+        }
+
+        static MarketEntry load(CompoundTag tag) {
+            MarketEntry entry = new MarketEntry();
+            entry.templateUuid = tag.getString("Template");
+            entry.copyUuid = tag.getString("Copy");
+            entry.dimension = tag.getString("Dimension");
+            entry.cloneName = tag.getString("CloneName");
+            entry.x = tag.getDouble("X"); entry.y = tag.getDouble("Y"); entry.z = tag.getDouble("Z");
+            entry.yRot = tag.getFloat("Yaw"); entry.xRot = tag.getFloat("Pitch");
+            entry.minPercent = tag.getInt("Min"); entry.maxPercent = tag.getInt("Max");
+            return entry;
+        }
+    }
+
+    private static final class MarketData extends SavedData {
+        final List<MarketEntry> entries = new ArrayList<>();
+        int minPercent = 80;
+        int maxPercent = 120;
+        long nextUpdateMillis;
+
+        static MarketData get(MinecraftServer server) {
+            return server.overworld().getDataStorage().computeIfAbsent(MarketData::load, MarketData::new, "npc_market_system");
+        }
+
+        static MarketData load(CompoundTag tag) {
+            MarketData data = new MarketData();
+            data.minPercent = tag.contains("Min") ? tag.getInt("Min") : 80;
+            data.maxPercent = tag.contains("Max") ? tag.getInt("Max") : 120;
+            data.nextUpdateMillis = tag.getLong("NextUpdate");
+            ListTag list = tag.getList("Entries", Tag.TAG_COMPOUND);
+            for (int i = 0; i < list.size(); i++) data.entries.add(MarketEntry.load(list.getCompound(i)));
+            return data;
+        }
+
+        @Override
+        public CompoundTag save(CompoundTag tag) {
+            tag.putInt("Min", minPercent);
+            tag.putInt("Max", maxPercent);
+            tag.putLong("NextUpdate", nextUpdateMillis);
+            ListTag list = new ListTag();
+            for (MarketEntry entry : entries) list.add(entry.save());
+            tag.put("Entries", list);
+            return tag;
+        }
+    }
+}
