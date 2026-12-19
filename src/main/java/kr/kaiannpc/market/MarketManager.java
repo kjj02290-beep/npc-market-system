@@ -1,6 +1,7 @@
 package kr.kaiannpc.market;
 
 import com.mojang.brigadier.arguments.IntegerArgumentType;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
@@ -215,6 +216,7 @@ public final class MarketManager {
             if (!(originalWrapped instanceof ICustomNpc<?> originalNpc) || !(originalNpc.getRole() instanceof IRoleTrader)) continue;
 
             Entity oldCopy = level.getEntity(UUID.fromString(entry.copyUuid));
+            if (oldCopy == null && !level.hasChunkAt(BlockPos.containing(entry.x, entry.y, entry.z))) continue;
             double x = oldCopy != null ? oldCopy.getX() : entry.x;
             double y = oldCopy != null ? oldCopy.getY() : entry.y;
             double z = oldCopy != null ? oldCopy.getZ() : entry.z;
@@ -290,6 +292,25 @@ public final class MarketManager {
                 entry.dimension + " " + String.format("%.1f, %.1f, %.1f", entry.x, entry.y, entry.z) +
                 " | " + entry.minPercent + "%~" + entry.maxPercent + "%";
             source.sendSuccess(() -> Component.literal(message), false);
+            ServerLevel level = getLevel(server, entry.dimension);
+            if (level != null) {
+                Entity copyEntity = level.getEntity(UUID.fromString(entry.copyUuid));
+                if (copyEntity != null && NpcAPI.Instance() != null) {
+                    IEntity<?> wrapped = NpcAPI.Instance().getIEntity(copyEntity);
+                    if (wrapped instanceof ICustomNpc<?> copyNpc && copyNpc.getRole() instanceof IRoleTrader trader) {
+                        for (int slot = 0; slot < 18; slot++) {
+                            IItemStack sold = trader.getSold(slot);
+                            IItemStack currency1 = trader.getCurrency1(slot);
+                            IItemStack currency2 = trader.getCurrency2(slot);
+                            if (sold == null || sold.isEmpty()) continue;
+                            String price = (currency1 == null || currency1.isEmpty() ? "" : currency1.getStackSize() + "x " + currency1.getDisplayName());
+                            if (currency2 != null && !currency2.isEmpty()) price += (price.isEmpty() ? "" : " + ") + currency2.getStackSize() + "x " + currency2.getDisplayName();
+                            String tradeLine = "   - " + sold.getDisplayName() + " ← " + (price.isEmpty() ? "가격 정보 없음" : price);
+                            source.sendSuccess(() -> Component.literal(tradeLine), false);
+                        }
+                    }
+                }
+            }
         }
         long next = data.nextUpdateMillis;
         String time = next == 0 ? "서버 시작 후 설정" : new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new java.util.Date(next));
