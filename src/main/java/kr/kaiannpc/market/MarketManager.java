@@ -105,7 +105,7 @@ public final class MarketManager {
         if (!(wrapped instanceof ICustomNpc<?> npc)) return fail(player, "CustomNPCs NPC가 아닙니다.");
         if (!(npc.getRole() instanceof IRoleTrader)) return fail(player, "해당 NPC의 역할이 상인이 아닙니다.");
 
-        MarketData data = MarketData.get(player.server);
+        MarketData data = MarketData.get(player.getServer());
         for (MarketEntry existing : data.entries) {
             if (existing.templateUuid.equals(target.getUUID().toString())) {
                 return fail(player, "이미 시세 관리에 등록된 NPC입니다.");
@@ -156,7 +156,7 @@ public final class MarketManager {
         NpcAPI api = NpcAPI.Instance();
         Entity target = getLookedAtEntity(player);
         if (target == null) return fail(player, "해제할 원본 NPC를 바라봐주세요.");
-        MarketData data = MarketData.get(player.server);
+        MarketData data = MarketData.get(player.getServer());
         MarketEntry found = null;
         for (MarketEntry entry : data.entries) {
             if (entry.templateUuid.equals(target.getUUID().toString())) {
