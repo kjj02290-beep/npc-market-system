@@ -31,14 +31,13 @@ jobs:
           for jar in $(find ~/.gradle/caches -type f -name '*.jar' | grep -iE 'customnpc|1052708' || true); do
             echo "=== JAR: $jar ==="
             if jar tf "$jar" | grep -q 'noppes/npcs/roles/RoleTrader.class'; then
-              echo "--- RoleTrader API signatures ---"
-              javap -classpath "$jar" -p noppes.npcs.roles.RoleTrader || true
-              echo "--- RoleTrader relevant bytecode ---"
-              javap -classpath "$jar" -p -c noppes.npcs.roles.RoleTrader | grep -n -A60 -B3 -E 'getCurrency1|getCurrency2|set\(|setSellOption' || true
-              echo "--- NpcMiscInventory API signatures ---"
-              javap -classpath "$jar" -p noppes.npcs.NpcMiscInventory || true
-              echo "--- EntityNPCInterface trader fields ---"
-              javap -classpath "$jar" -p noppes.npcs.entity.EntityNPCInterface | grep -i -E 'role|update' || true
+              echo "--- RoleTrader setter full bytecode ---"
+              javap -classpath "$jar" -p -c noppes.npcs.roles.RoleTrader | sed -n '/public void set(/,/public void remove(/p' || true
+              echo "--- ItemStack wrapper classes ---"
+              jar tf "$jar" | grep -E 'ScriptItemStack.class|ItemStackWrapper.class' | head -20 || true
+              for cls in noppes.npcs.scripted.ScriptItemStack noppes.npcs.api.wrapper.ItemStackWrapper; do
+                javap -classpath "$jar" -p -c "$cls" 2>/dev/null | grep -n -A18 -B2 -E 'getName\(|getMCItemStack\(|setStackSize\(|copy\(' || true
+              done
             fi
           done
       - name: Upload JAR
