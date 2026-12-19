@@ -13,8 +13,10 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.phys.EntityHitResult;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.saveddata.SavedData;
 import net.minecraftforge.event.RegisterCommandsEvent;
 import net.minecraftforge.event.TickEvent;
@@ -326,9 +328,50 @@ public final class MarketManager {
     }
 
     private static Entity getLookedAtEntity(ServerPlayer player) {
-        HitResult hit = player.pick(TARGET_RANGE, 0.0F, false);
-        if (hit instanceof EntityHitResult entityHit) return entityHit.getEntity();
-        return null;
+        NpcAPI api = NpcAPI.Instance();
+        if (api == null) return null;
+
+        Vec3 start = player.getEyePosition();
+        Vec3 end = start.add(player.getLookAngle().scale(TARGET_RANGE));
+        Entity nearestNpc = null;
+        Vec3 nearestHit = null;
+        double nearestDistance = TARGET_RANGE * TARGET_RANGE;
+
+        // Search nearby entities directly instead of relying on Entity.pick(),
+        // which may not select CustomNPC entities consistently on the server.
+        for (Entity candidate : player.level().getEntities(
+                player, player.getBoundingBox().inflate(TARGET_RANGE),
+                entity -> entity != player && !entity.isSpectator())) {
+            IEntity<?> wrapped;
+            try {
+                wrapped = api.getIEntity(candidate);
+            } catch (RuntimeException ignored) {
+                continue;
+            }
+            if (!(wrapped instanceof ICustomNpc<?>)) continue;
+
+            var intersection = candidate.getBoundingBox().inflate(0.15D).clip(start, end);
+            if (intersection.isEmpty()) continue;
+
+            Vec3 hit = intersection.get();
+            double distance = start.distanceToSqr(hit);
+            if (distance < nearestDistance) {
+                nearestDistance = distance;
+                nearestNpc = candidate;
+                nearestHit = hit;
+            }
+        }
+
+        if (nearestNpc == null || nearestHit == null) return null;
+
+        // Do not select an NPC hidden behind a solid block.
+        HitResult blockHit = player.level().clip(new ClipContext(
+                start, end, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player));
+        if (blockHit.getType() != HitResult.Type.MISS
+                && start.distanceToSqr(blockHit.getLocation()) + 1.0E-4D < nearestDistance) {
+            return null;
+        }
+        return nearestNpc;
     }
 
     private static ServerLevel getLevel(MinecraftServer server, String dimension) {
