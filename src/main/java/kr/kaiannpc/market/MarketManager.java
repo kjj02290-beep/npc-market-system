@@ -194,8 +194,13 @@ public final class MarketManager {
             entry.minPercent = min;
             entry.maxPercent = max;
         }
+        // Applying a new range must also reroll every registered trader immediately.
+        int updated = rerollAllInternal(server, data);
         data.setDirty();
-        source.sendSuccess(() -> Component.literal("시세 변동 범위를 " + min + "% ~ " + max + "%로 설정했습니다."), true);
+        source.sendSuccess(() -> Component.literal(
+            "시세 변동 범위 설정 및 즉시 적용 완료: " + min + "% ~ " + max +
+            "% / 가격 갱신 " + updated + "개 NPC"
+        ), true);
         return Command.SINGLE_SUCCESS;
     }
 
