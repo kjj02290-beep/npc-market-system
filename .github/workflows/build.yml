@@ -32,7 +32,14 @@ jobs:
             echo "=== JAR: $jar ==="
             jar tf "$jar" | grep -E 'noppes/npcs/(roles/RoleTrader|api/entity/data/role/IRoleTrader|entity/EntityCustomNpc|entity/EntityNPCInterface).*class' | head -80 || true
             if jar tf "$jar" | grep -q 'noppes/npcs/roles/RoleTrader.class'; then
-              javap -classpath "$jar" -p -c noppes.npcs.roles.RoleTrader | sed -n '1,260p'
+              echo "--- RoleTrader methods ---"
+              javap -classpath "$jar" -p noppes.npcs.roles.RoleTrader
+              echo "--- RoleTrader setter bytecode ---"
+              javap -classpath "$jar" -p -c noppes.npcs.roles.RoleTrader | grep -n -A75 -B4 -E 'void set\\(|getCurrency1|getCurrency2'
+              echo "--- NpcMiscInventory setters ---"
+              javap -classpath "$jar" -p -c noppes.npcs.NpcMiscInventory | grep -n -A60 -B4 -E 'setItem|setChanged|setDirty'
+              echo "--- EntityNPCInterface role fields/methods ---"
+              javap -classpath "$jar" -p noppes.npcs.entity.EntityNPCInterface | grep -i -E 'role|update'
             fi
           done
       - name: Upload JAR
