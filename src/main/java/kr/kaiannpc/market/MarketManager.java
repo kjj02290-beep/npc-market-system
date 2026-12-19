@@ -116,7 +116,7 @@ public final class MarketManager {
         String cloneName = "npc_market_" + UUID.randomUUID().toString().replace("-", "");
         ICloneHandler clones = api.getClones();
         clones.set(CLONE_TAB, cloneName, wrapped);
-        double copyX = target.getX() + 2.0D;
+        double copyX = target.getX() + (Math.floorMod(target.blockPosition().getX(), 16) < 8 ? 2.0D : -2.0D);
         double copyY = target.getY();
         double copyZ = target.getZ();
         IEntity<?> spawned = clones.spawn(copyX, copyY, copyZ, CLONE_TAB, cloneName, api.getIWorld((ServerLevel) player.serverLevel()));
