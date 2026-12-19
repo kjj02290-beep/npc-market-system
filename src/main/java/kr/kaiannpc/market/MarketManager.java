@@ -151,9 +151,11 @@ public final class MarketManager {
         entry.minPercent = data.minPercent;
         entry.maxPercent = data.maxPercent;
         data.entries.add(entry);
-        randomizePrices(npc, copyNpc, entry.minPercent, entry.maxPercent);
+        int initialPriceSlots = randomizePrices(npc, copyNpc, entry.minPercent, entry.maxPercent);
         data.setDirty();
-        player.sendSystemMessage(Component.literal("시세 NPC 등록 완료: 원본 NPC를 복제해 2블록 옆에 판매용 NPC를 만들었습니다."));
+        player.sendSystemMessage(Component.literal(
+            "시세 NPC 등록 완료: 판매용 복제 NPC 생성 / 최초 가격 적용 확인 " + initialPriceSlots + "개 거래 슬롯"
+        ));
         return Command.SINGLE_SUCCESS;
     }
 
@@ -256,13 +258,13 @@ public final class MarketManager {
 
             IEntity<?> activeWrapped = api.getIEntity(activeCopy);
             if (!(activeWrapped instanceof ICustomNpc<?> activeNpc) || !(activeNpc.getRole() instanceof IRoleTrader)) continue;
-            randomizePrices(originalNpc, activeNpc, entry.minPercent, entry.maxPercent);
+            int verifiedSlots = randomizePrices(originalNpc, activeNpc, entry.minPercent, entry.maxPercent);
+            updated += verifiedSlots;
             entry.x = x;
             entry.y = y;
             entry.z = z;
             entry.yRot = yaw;
             entry.xRot = pitch;
-            updated++;
         }
         data.setDirty();
         return updated;
