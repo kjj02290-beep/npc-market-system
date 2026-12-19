@@ -203,7 +203,7 @@ public final class MarketManager {
         source.sendSuccess(() -> Component.literal(
             updated > 0
                 ? "시세 변동 범위 설정 및 복제 NPC 가격 적용 완료: " + min + "% ~ " + max + "% / 변경 확인된 거래 슬롯 " + updated + "개"
-                : "시세 변동 범위는 저장했지만 방향 전환을 적용할 거래 슬롯이 없습니다. 원본 NPC의 에메랄드 지불 거래를 확인해주세요."
+                : "시세 변동 범위는 저장했지만 방향 전환을 적용할 거래 슬롯이 없습니다. 원본 NPC의 기존 아이템 지불 거래를 확인해주세요."
         ), true);
         return Command.SINGLE_SUCCESS;
     }
@@ -215,7 +215,7 @@ public final class MarketManager {
         source.sendSuccess(() -> Component.literal(
             updated > 0
                 ? "시세 변경 완료: 복제 NPC의 가격 변경을 " + updated + "개 거래 슬롯에서 확인했습니다. 다음 정기 갱신 시간은 유지됩니다."
-                : "시세 변경 실패: 방향 전환을 확인한 거래 슬롯이 없습니다. 원본 NPC의 에메랄드 지불 거래와 복제 NPC 등록 상태를 확인해주세요."
+                : "시세 변경 실패: 방향 전환을 확인한 거래 슬롯이 없습니다. 원본 NPC의 기존 아이템 지불 거래와 복제 NPC 등록 상태를 확인해주세요."
         ), true);
         return Command.SINGLE_SUCCESS;
     }
@@ -272,9 +272,10 @@ public final class MarketManager {
     }
 
     /**
-     * Reverses emerald-based trades on the cloned NPC only:
-     * the former result becomes the required input, and the former emerald payment
-     * becomes the result. The randomized market price is applied to the result count.
+     * Reverses each populated trade on the cloned NPC only.
+     * The original result becomes the payment item, and the original payment item
+     * becomes the result. Price variation is applied to the payment quantity.
+     * No specific currency type (such as emerald) is required.
      */
     private static int randomizePrices(
             ICustomNpc<?> sourceNpc,
@@ -288,47 +289,53 @@ public final class MarketManager {
 
         int changedSlots = 0;
         for (int slot = 0; slot < 18; slot++) {
-            IItemStack sold = sourceRole.getSold(slot);
-            if (sold == null || sold.isEmpty() || sold.getMCItemStack() == null) continue;
-
-            IItemStack baseCurrency1 = sourceRole.getCurrency1(slot);
-            IItemStack baseCurrency2 = sourceRole.getCurrency2(slot);
-            boolean emeraldInFirst = isEmerald(baseCurrency1);
-            boolean emeraldInSecond = isEmerald(baseCurrency2);
-            if (!emeraldInFirst && !emeraldInSecond) continue;
-
-            IItemStack emeraldBase = emeraldInFirst ? baseCurrency1 : baseCurrency2;
-            ItemStack newPayment = sold.getMCItemStack().copy();
-            ItemStack payout = emeraldBase.getMCItemStack().copy();
-            int basePrice = (emeraldInFirst ? baseCurrency1.getStackSize() : 0)
-                + (emeraldInSecond ? baseCurrency2.getStackSize() : 0);
-
-            ItemStack previousPayout = copyRole.inventorySold.getItem(slot);
-            int previousAmount = ItemStack.isSameItemSameTags(previousPayout, payout)
-                ? previousPayout.getCount() : -1;
-            payout.setCount(randomizedPriceQuantity(
-                basePrice, payout.getMaxStackSize(), min, max, previousAmount));
-
-            // Replace the emerald input slot with the old result item.
-            int paymentIndex = emeraldInFirst ? slot : slot + 18;
-            copyRole.inventoryCurrency.setItem(paymentIndex, newPayment.copy());
-
-            // If both payment slots were emeralds, one crop input is sufficient.
-            if (emeraldInFirst && emeraldInSecond) {
-                copyRole.inventoryCurrency.setItem(slot + 18, ItemStack.EMPTY);
+            IItemStack sourceResult = sourceRole.getSold(slot);
+            if (sourceResult == null || sourceResult.isEmpty()
+                    || sourceResult.getMCItemStack() == null) {
+                continue;
             }
 
-            // The old emerald payment is now the trade result.
-            copyRole.inventorySold.setItem(slot, payout.copy());
+            IItemStack sourcePayment1 = sourceRole.getCurrency1(slot);
+            IItemStack sourcePayment2 = sourceRole.getCurrency2(slot);
 
-            ItemStack writtenPayment = copyRole.inventoryCurrency.getItem(paymentIndex);
-            ItemStack writtenPayout = copyRole.inventorySold.getItem(slot);
+            // Prefer the first payment slot; use the second only when the first is empty.
+            boolean useFirstPaymentSlot = sourcePayment1 != null && !sourcePayment1.isEmpty()
+                && sourcePayment1.getMCItemStack() != null;
+            IItemStack sourcePayment = useFirstPaymentSlot ? sourcePayment1 : sourcePayment2;
+            if (sourcePayment == null || sourcePayment.isEmpty()
+                    || sourcePayment.getMCItemStack() == null) {
+                continue;
+            }
+
+            int paymentInventoryIndex = useFirstPaymentSlot ? slot : slot + 18;
+
+            // Former output item is now the item the player must provide.
+            ItemStack newPayment = sourceResult.getMCItemStack().copy();
+            // Former payment item is now what the NPC gives back.
+            ItemStack newResult = sourcePayment.getMCItemStack().copy();
+
+            ItemStack previousPayment = copyRole.inventoryCurrency.getItem(paymentInventoryIndex);
+            int previousAmount = ItemStack.isSameItemSameTags(previousPayment, newPayment)
+                ? previousPayment.getCount() : -1;
+
+            newPayment.setCount(randomizedPriceQuantity(
+                sourceResult.getStackSize(),
+                newPayment.getMaxStackSize(),
+                min,
+                max,
+                previousAmount));
+
+            copyRole.inventoryCurrency.setItem(paymentInventoryIndex, newPayment.copy());
+            copyRole.inventorySold.setItem(slot, newResult.copy());
+
+            ItemStack writtenPayment = copyRole.inventoryCurrency.getItem(paymentInventoryIndex);
+            ItemStack writtenResult = copyRole.inventorySold.getItem(slot);
             boolean paymentVerified = ItemStack.isSameItemSameTags(writtenPayment, newPayment)
                 && writtenPayment.getCount() == newPayment.getCount();
-            boolean payoutVerified = ItemStack.isSameItemSameTags(writtenPayout, payout)
-                && writtenPayout.getCount() == payout.getCount();
+            boolean resultVerified = ItemStack.isSameItemSameTags(writtenResult, newResult)
+                && writtenResult.getCount() == newResult.getCount();
 
-            if (paymentVerified && payoutVerified) {
+            if (paymentVerified && resultVerified) {
                 changedSlots++;
             } else {
                 System.err.println("[NPC Market System] Failed to verify reversed trade in clone slot " + slot);
@@ -367,12 +374,6 @@ public final class MarketManager {
     private static int scaledQuantity(int baseAmount, int maxStackSize, int percent) {
         long quantity = Math.round(baseAmount * (percent / 100.0D));
         return (int) Math.max(1L, Math.min((long) maxStackSize, quantity));
-    }
-
-    private static boolean isEmerald(IItemStack stack) {
-        return stack != null && !stack.isEmpty()
-            && stack.getMCItemStack() != null
-            && stack.getMCItemStack().is(net.minecraft.world.item.Items.EMERALD);
     }
 
     private static int listEntries(MinecraftServer server, net.minecraft.commands.CommandSourceStack source) {
