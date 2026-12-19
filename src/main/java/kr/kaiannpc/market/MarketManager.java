@@ -35,6 +35,7 @@ import net.minecraft.commands.Commands;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 
@@ -136,6 +137,7 @@ public final class MarketManager {
 
         MarketEntry entry = new MarketEntry();
         entry.templateUuid = target.getUUID().toString();
+        entry.templateFingerprint = templateFingerprint(target);
         entry.copyUuid = copyEntity.getUUID().toString();
         entry.dimension = player.serverLevel().dimension().location().toString();
         entry.cloneName = cloneName;
@@ -223,21 +225,26 @@ public final class MarketManager {
             float yaw = oldCopy != null ? oldCopy.getYRot() : entry.yRot;
             float pitch = oldCopy != null ? oldCopy.getXRot() : entry.xRot;
 
-            ICloneHandler clones = api.getClones();
-            clones.set(CLONE_TAB, entry.cloneName, originalWrapped);
-            IEntity<?> spawned = clones.spawn(x, y, z, CLONE_TAB, entry.cloneName, api.getIWorld(level));
-            if (spawned == null || spawned.getMCEntity() == null) continue;
-            Entity newCopyEntity = spawned.getMCEntity();
-            newCopyEntity.setYRot(yaw);
-            newCopyEntity.setXRot(pitch);
-            IEntity<?> newCopyWrapped = api.getIEntity(newCopyEntity);
-            if (!(newCopyWrapped instanceof ICustomNpc<?> newCopyNpc) || !(newCopyNpc.getRole() instanceof IRoleTrader)) {
-                newCopyEntity.discard();
-                continue;
+            Entity activeCopy = oldCopy;
+            String fingerprint = templateFingerprint(originalEntity);
+            boolean refreshClone = oldCopy == null || !Objects.equals(entry.templateFingerprint, fingerprint);
+            if (refreshClone) {
+                ICloneHandler clones = api.getClones();
+                clones.set(CLONE_TAB, entry.cloneName, originalWrapped);
+                IEntity<?> spawned = clones.spawn(x, y, z, CLONE_TAB, entry.cloneName, api.getIWorld(level));
+                if (spawned == null || spawned.getMCEntity() == null) continue;
+                Entity refreshedEntity = spawned.getMCEntity();
+                refreshedEntity.setYRot(yaw);
+                refreshedEntity.setXRot(pitch);
+                if (oldCopy != null && oldCopy != refreshedEntity) oldCopy.discard();
+                activeCopy = refreshedEntity;
+                entry.copyUuid = refreshedEntity.getUUID().toString();
+                entry.templateFingerprint = fingerprint;
             }
-            randomizePrices(originalNpc, newCopyNpc, entry.minPercent, entry.maxPercent);
-            if (oldCopy != null && oldCopy != newCopyEntity) oldCopy.discard();
-            entry.copyUuid = newCopyEntity.getUUID().toString();
+
+            IEntity<?> activeWrapped = api.getIEntity(activeCopy);
+            if (!(activeWrapped instanceof ICustomNpc<?> activeNpc) || !(activeNpc.getRole() instanceof IRoleTrader)) continue;
+            randomizePrices(originalNpc, activeNpc, entry.minPercent, entry.maxPercent);
             entry.x = x;
             entry.y = y;
             entry.z = z;
@@ -332,6 +339,23 @@ public final class MarketManager {
         }
     }
 
+    private static String templateFingerprint(Entity entity) {
+        CompoundTag snapshot = entity.saveWithoutId(new CompoundTag());
+        snapshot.remove("Pos");
+        snapshot.remove("Motion");
+        snapshot.remove("Rotation");
+        snapshot.remove("Health");
+        snapshot.remove("Air");
+        snapshot.remove("FallDistance");
+        snapshot.remove("Fire");
+        snapshot.remove("OnGround");
+        snapshot.remove("PortalCooldown");
+        snapshot.remove("HurtTime");
+        snapshot.remove("DeathTime");
+        snapshot.remove("HurtByTimestamp");
+        return snapshot.toString();
+    }
+
     private static long nextHour(long now) {
         long hour = 60L * 60L * 1000L;
         return (Math.floorDiv(now, hour) + 1L) * hour;
@@ -345,6 +369,7 @@ public final class MarketManager {
     private static final class MarketEntry {
         String templateUuid;
         String copyUuid;
+        String templateFingerprint;
         String dimension;
         String cloneName;
         double x, y, z;
@@ -355,6 +380,7 @@ public final class MarketManager {
             CompoundTag tag = new CompoundTag();
             tag.putString("Template", templateUuid);
             tag.putString("Copy", copyUuid);
+            tag.putString("TemplateFingerprint", templateFingerprint == null ? "" : templateFingerprint);
             tag.putString("Dimension", dimension);
             tag.putString("CloneName", cloneName);
             tag.putDouble("X", x); tag.putDouble("Y", y); tag.putDouble("Z", z);
@@ -367,6 +393,7 @@ public final class MarketManager {
             MarketEntry entry = new MarketEntry();
             entry.templateUuid = tag.getString("Template");
             entry.copyUuid = tag.getString("Copy");
+            entry.templateFingerprint = tag.getString("TemplateFingerprint");
             entry.dimension = tag.getString("Dimension");
             entry.cloneName = tag.getString("CloneName");
             entry.x = tag.getDouble("X"); entry.y = tag.getDouble("Y"); entry.z = tag.getDouble("Z");
