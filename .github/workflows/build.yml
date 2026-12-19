@@ -24,6 +24,17 @@ jobs:
           gradle-version: '8.8'
       - name: Build
         run: gradle --no-daemon build
+      - name: Inspect CustomNPC trader implementation
+        shell: bash
+        run: |
+          set -e
+          for jar in $(find ~/.gradle/caches -type f -name '*.jar' | grep -iE 'customnpc|1052708' || true); do
+            echo "=== JAR: $jar ==="
+            jar tf "$jar" | grep -E 'noppes/npcs/(roles/RoleTrader|api/entity/data/role/IRoleTrader|entity/EntityCustomNpc|entity/EntityNPCInterface).*class' | head -80 || true
+            if jar tf "$jar" | grep -q 'noppes/npcs/roles/RoleTrader.class'; then
+              javap -classpath "$jar" -p -c noppes.npcs.roles.RoleTrader | sed -n '1,260p'
+            fi
+          done
       - name: Upload JAR
         uses: actions/upload-artifact@v4
         with:
